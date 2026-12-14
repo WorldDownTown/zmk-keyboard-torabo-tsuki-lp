@@ -1,6 +1,93 @@
 name: Build ZMK firmware
 on: [push, pull_request, workflow_dispatch]
 
+permissions:
+  contents: read
+
 jobs:
+  matrix:
+    runs-on: ubuntu-22.04
+    outputs:
+      keyboards: ${{ steps.read.outputs.keyboards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "keyboards=$(yq -oj -I0 build.yaml)" >> "$GITHUB_OUTPUT"
+
   build:
-    uses: zmkfirmware/zmk/.github/workflows/build-user-config.yml@v0.3
+    needs: matrix
+    runs-on: ubuntu-latest
+    container:
+      image: zmkfirmware/zmk-build-arm:stable
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.keyboards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up West workspace
+        shell: bash
+        run: |
+          workspace="$(mktemp -d)"
+          cp -R config "$workspace/config"
+          cd "$workspace"
+          west init -l config
+          west update --fetch-opt=--filter=tree:0
+
+          # The battery module needs power-off support for low voltage, but must
+          # not force ZMK's separate inactivity sleep feature on.
+          git -C zmk-feature-non-lipo-battery-management apply \
+            "$GITHUB_WORKSPACE/patches/non-lipo-preserve-poweroff.patch"
+          west zephyr-export
+          echo "WEST_WORKSPACE=$workspace" >> "$GITHUB_ENV"
+
+      - name: Build and verify UF2
+        shell: bash
+        env:
+          BOARD: ${{ matrix.board }}
+          SHIELD: ${{ matrix.shield }}
+          SNIPPETS: ${{ matrix.snippet }}
+          ARTIFACT: ${{ matrix.artifact-name || 'settings_reset-bmp_boost-zmk' }}
+        run: |
+          cd "$WEST_WORKSPACE"
+          args=()
+          if [[ -n "$SNIPPETS" ]]; then
+            read -ra snippets <<< "$SNIPPETS"
+            for snippet in "${snippets[@]}"; do
+              args+=(-S "$snippet")
+            done
+          fi
+          west build -s zmk/app -d build -b "$BOARD" "${args[@]}" -- \
+            -DSHIELD="$SHIELD" -DZMK_CONFIG="$WEST_WORKSPACE/config" \
+            -DZMK_EXTRA_MODULES="$GITHUB_WORKSPACE"
+
+          if [[ "$SHIELD" == torabo_tsuki_lp_* ]]; then
+            config=build/zephyr/.config
+            grep -Fx '# CONFIG_ZMK_SLEEP is not set' "$config"
+            grep -Fx 'CONFIG_ZMK_NON_LIPO_ADV_SLEEP_TIMEOUT=0' "$config"
+            grep -Fx 'CONFIG_ZMK_NON_LIPO_BATTERY_MANAGEMENT=y' "$config"
+            grep -Fx 'CONFIG_ZMK_NON_LIPO_LOW_MV=900' "$config"
+            grep -Fx 'CONFIG_POWEROFF=y' "$config"
+          fi
+
+          shopt -s nullglob
+          uf2_files=(build/zephyr/*.uf2)
+          [[ "${#uf2_files[@]}" -eq 1 ]]
+          mkdir -p "$GITHUB_WORKSPACE/firmware"
+          cp "${uf2_files[0]}" "$GITHUB_WORKSPACE/firmware/$ARTIFACT.uf2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.artifact-name || 'settings_reset-bmp_boost-zmk' }}
+          path: firmware/*.uf2
+          if-no-files-found: error
+
+  firmware:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact/merge@v4
+        with:
+          name: firmware
+          pattern: firmware-*
+          delete-merged: true
