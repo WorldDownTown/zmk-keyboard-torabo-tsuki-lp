@@ -1,0 +1,16 @@
+diff --git a/Kconfig b/Kconfig
+index 6849445..0f86370 100644
+--- a/Kconfig
++++ b/Kconfig
+@@ -4,7 +4,10 @@
+ config ZMK_NON_LIPO_BATTERY_MANAGEMENT
+     bool "Non-LiPo battery monitoring and management"
+     depends on DT_HAS_ZMK_NON_LIPO_BATTERY_ENABLED
+-    select ZMK_SLEEP 
++    # Keep the voltage protection without forcing inactivity sleep.
++    select POWEROFF
++    select ZMK_PM_DEVICE_SUSPEND_RESUME
++    imply USB
+     select ADC 
+     select ADC_NRFX_SAADC
+     select SENSOR
